@@ -62,6 +62,8 @@ jobs:
           set -euo pipefail
           src=$RUNNER_TEMP/src
           ctx=$RUNNER_TEMP/ctx
+          # RUNNER_TEMP ist nicht immer leer: der Runner räumt es nicht auf, wo ein Container-Job root-eigene Reste ließ
+          rm -rf "$src" "$ctx"
           git init -q "$src"
           auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
           GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \

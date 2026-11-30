@@ -1176,6 +1176,7 @@ status_verb() {  # Release, Konventionsversion, Backup-Alter und Revision von de
   #               (finish nennt ihn). Ohne Symlink deploy Exit 2. Keine Sperre, keine Logdatei. Hooks sehen SHA und REL
   #               des aktiven Release und ein leeres PREV_SHA.
   local drift=0 s t newest='' reg rev out hash ref id want line
+  local -a shared=()
   local fmt='{{index .Config.Labels "com.docker.compose.config-hash"}} {{.Config.Image}} {{.Image}}'
   if [[ -z $PREV_SHA ]]; then
     step=ende
@@ -1214,15 +1215,26 @@ status_verb() {  # Release, Konventionsversion, Backup-Alter und Revision von de
   split_services
   call='docker compose ps oder docker inspect'
   find_containers "${gated[@]}" "${nogate[@]}"
+  # Einen Service, der einen Namensraum eines anderen teilt (network_mode, ipc oder pid "service:<x>", volumes_from),
+  # hasht Compose beim Erstellen mit der Container-ID von <x>: sein Label gleicht config --hash nie und zählt nicht.
+  # Das JSON von config kann Werte tragen und geht nur in die Pipe nach jq, das nur Service-Namen ausgibt.
+  call='docker compose config --format json'
+  out=$({ compose_dep config --format json --no-env-resolution 2>/dev/null || compose_dep config --format json; } |
+    jq -r '.services | to_entries[]
+      | select(([.value.network_mode, .value.ipc, .value.pid] | any(.[] | strings; startswith("service:")))
+          or (.value.volumes_from // [] | any(startswith("container:") | not))) | .key')
+  mapfile -t shared <<<"$out"
   for s in "${!cid[@]}"; do
     call="docker inspect für $s"
     out=$(docker inspect --format "$fmt" "${cid[$s]}")
     read -r hash ref id <<<"$out"
-    call="docker compose config --hash $s"
-    want=$(compose_dep config --hash "$s")
-    if [[ $hash != "${want##* }" ]]; then
-      say "Drift: $s: das Label com.docker.compose.config-hash weicht von config --hash ab"
-      drift=1
+    if ! among "$s" "${shared[@]}"; then
+      call="docker compose config --hash $s"
+      want=$(compose_dep config --hash "$s")
+      if [[ $hash != "${want##* }" ]]; then
+        say "Drift: $s: das Label com.docker.compose.config-hash weicht von config --hash ab"
+        drift=1
+      fi
     fi
     line=$(awk -v r="$ref" '$1 == r { print $1 ($2 == "" ? "" : "@" $2); exit }' "$REL.images" 2>/dev/null) || line=''
     want=''
@@ -1435,7 +1447,7 @@ backup() {  # <label>: das Archiv backups/<label>-<utc>.tar.gpg, dann die Retent
 # gelten also der Fassung, die dieses deploy.sh mitbringt.
 # --- eingebettet: Anfang
 canon_sha256_dev=ce96d2d8a30bad3e96ea78d5b0b978be34c3a74128ef981a7ca538e687bdc532
-canon_sha256_build_push=360f84a5aa41418d72a9d9aa1bc23dcaf46a8efde3ab9853544b5bef6c4e9a86
+canon_sha256_build_push=dad7152869e35fa9a60ff2e701aba7e3d75bc66b96ff8a366d45f835d685a483
 canon_gitignore() {
   cat <<'GITIGNORE_BLOCK'
 # convention v1 begin
