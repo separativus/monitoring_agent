@@ -2,8 +2,10 @@
 # `stack` label) identical on every host, regardless of checkout directory name.
 name: monitoring_agent
 
-# The compose file is identical on every host. Per-host input comes from .env
-# next to this file (template: .env.example, seeded by deploy.sh):
+# The compose file is identical on every host. Per-host input comes from
+# .envs/compose.env (sample: .envs/compose.env.sample), passed with --env-file
+# by deploy/deploy.sh and dev.sh:
+#   REGISTRY            required - registry host the mirrored images come from
 #   BIND_IP             required - host address the exporters bind to
 #   CADVISOR_MEM_LIMIT  optional - default 1g   (pi: 512m)
 #   CADVISOR_CPUS       optional - default 2.0  (pi: 1.0)
@@ -20,7 +22,7 @@ services:
   # Node Exporter - Host metrics (CPU, RAM, disk, network)
   # ---------------------------------------------------------------------------
   node-exporter:
-    image: prom/node-exporter:v1.13.1
+    image: ${REGISTRY:?set REGISTRY in .envs/compose.env}/mirror/docker.io/prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe
     container_name: node-exporter
     restart: unless-stopped
     volumes:
@@ -33,7 +35,7 @@ services:
       - '--path.rootfs=/rootfs'
       - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
     ports:
-      - "${BIND_IP:?set BIND_IP in .env, see .env.example}:9100:9100"
+      - "${BIND_IP:?set BIND_IP in .envs/compose.env, see .envs/compose.env.sample}:9100:9100"
     healthcheck:
       # Probe "/" (landing page), not /metrics: wget --spider closes the
       # connection after the headers and node-exporter then logs one
@@ -51,7 +53,7 @@ services:
   # cAdvisor - Container metrics (CPU, RAM, network, disk per container)
   # ---------------------------------------------------------------------------
   cadvisor:
-    image: gcr.io/cadvisor/cadvisor:v0.55.1
+    image: ${REGISTRY:?set REGISTRY in .envs/compose.env}/mirror/gcr.io/cadvisor/cadvisor:v0.55.1@sha256:3de2bd5203120b866d74a9b283b2ffb8ec382fbf9dc321814700c6ea6f44ec57
     container_name: cadvisor
     restart: unless-stopped
     privileged: true
@@ -68,7 +70,7 @@ services:
       # No dashboard uses container_fs_usage/inodes.
       - '--disable_metrics=disk,advtcp,cpu_topology,cpuset,hugetlb,memory_numa,process,referenced_memory,resctrl,sched,tcp,udp'
     ports:
-      - "${BIND_IP:?set BIND_IP in .env, see .env.example}:8080:8080"
+      - "${BIND_IP:?set BIND_IP in .envs/compose.env, see .envs/compose.env.sample}:8080:8080"
     tmpfs:
       # Scratch space for the healthcheck's dockerd-PID marker. A tmpfs is
       # empty on every container (re)start, so a fresh cAdvisor never
