@@ -1,0 +1,239 @@
+# convention v1.0 — canonical: container-registry/convention/build-push.yml; hier nicht ändern
+# Veröffentlicht die eigenen Images und das Bundle eines Commits im Harbor-Projekt des Repos (R24, R29, R30).
+#   workflow_run       CI eines Push auf main dieses Repos endete grün: Tags <sha> und main
+#   workflow_dispatch  sha: jeder Commit des Repos, 40 Hex-Zeichen in Kleinbuchstaben; nur Tag <sha>, main und der
+#                      Cache bleiben unverändert
+# Alles Repo-Spezifische kommt aus deploy/stack.sh des gebauten Commits: PROJECT, NAME, DEPLOY_HOSTS, IMAGES, BINFMT,
+# BUNDLE_EXTRA. Ohne stack.sh, oder ohne IMAGES und ohne deploy/compose.yml, endet der Lauf nach dem Holen des
+# Commits als No-op. Gebaut wird nur aus git archive des Commits, nie aus dem Arbeitsbaum des Runners.
+# Secrets (new-project.sh): HARBOR_USERNAME (robot$<project>-cicd), HARBOR_PASSWORD, COSIGN_PRIVATE_KEY,
+# COSIGN_PASSWORD. Variable: RUNNER_LABEL. Der Lauf deployt nie; die Step-Summary nennt den Befehl je Host.
+name: Build & Push Images
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit des Repos (40 Hex-Zeichen in Kleinbuchstaben); setzt weder main noch den Cache"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+# Je sha höchstens ein Lauf, ein zweiter wartet.
+concurrency:
+  group: build-push-${{ github.event.workflow_run.head_sha || inputs.sha }}
+  cancel-in-progress: false
+
+jobs:
+  build-push:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: [self-hosted, "${{ vars.RUNNER_LABEL }}"]
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha || inputs.sha }}
+
+    steps:
+      - name: sha prüfen
+        run: |
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "::error::sha hat nicht 40 Hex-Zeichen in Kleinbuchstaben"; exit 1; }
+
+      # Ein frisches Repo unter $RUNNER_TEMP, kein Checkout: das Token erreicht git nur über die Umgebung dieses einen
+      # fetch, nie über argv, eine URL oder eine Konfigdatei. Ein No-op endet hier, vor Secrets, cosign und Login.
+      - name: Commit holen und archivieren
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GIT_CONFIG_GLOBAL: /dev/null
+          GIT_CONFIG_NOSYSTEM: "1"
+        run: |
+          set -euo pipefail
+          src=$RUNNER_TEMP/src
+          ctx=$RUNNER_TEMP/ctx
+          git init -q "$src"
+          auth=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git -C "$src" fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$SHA"
+          mkdir "$ctx"
+          git -C "$src" archive "$SHA" | tar -x -C "$ctx"
+          if [[ -f $ctx/deploy/stack.sh ]]; then
+            IMAGES=()
+            # shellcheck source=/dev/null  # deploy/stack.sh des gebauten Commits
+            source "$ctx/deploy/stack.sh"
+            if ((${#IMAGES[@]})) || [[ -f $ctx/deploy/compose.yml ]]; then
+              echo "PUBLISH=true" >>"$GITHUB_ENV"
+              exit 0
+            fi
+          fi
+          echo "nichts zu veröffentlichen"
+
+      # Vor jedem Build: ein Image geht nie unsigniert hinaus.
+      - name: Secrets prüfen
+        if: env.PUBLISH == 'true'
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          missing=0
+          for name in HARBOR_USERNAME HARBOR_PASSWORD COSIGN_PRIVATE_KEY COSIGN_PASSWORD; do
+            [[ -n ${!name:-} ]] || { echo "::error::the repository secret $name is not set"; missing=1; }
+          done
+          exit "$missing"
+
+      # docker hält je Registry einen Login, und andere Repos melden sich auf diesem Host bei derselben an.
+      - name: Job-eigenes DOCKER_CONFIG
+        if: env.PUBLISH == 'true'
+        run: |
+          install -d -m 700 "$RUNNER_TEMP/docker-config"
+          echo "DOCKER_CONFIG=$RUNNER_TEMP/docker-config" >>"$GITHUB_ENV"
+
+      # Immer die Release-Binärdatei, auch wenn ein cosign im PATH liegt; geprüft, bevor sie läuft.
+      - name: cosign v2.6.5 laden
+        if: env.PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/bin/cosign" \
+            https://github.com/sigstore/cosign/releases/download/v2.6.5/cosign-linux-amd64
+          echo "c3b4f5410e608af03a5eb0aaac84a4313d8da131248e08ff1759ac70c79d1644  $RUNNER_TEMP/bin/cosign" |
+            sha256sum --check --strict
+          chmod +x "$RUNNER_TEMP/bin/cosign"
+
+      # Der LAN-Name, nicht der öffentliche: Cloudflare begrenzt Request-Bodies auf 100 MB, Schichten sind größer.
+      - name: Anmelden an hydra.registry.com
+        if: env.PUBLISH == 'true'
+        env:
+          HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+        run: printf '%s' "$HARBOR_PASSWORD" | docker login hydra.registry.com -u "$HARBOR_USERNAME" --password-stdin
+
+      # IMAGES in Listenreihenfolge, dann das Bundle; jedes per Digest signiert und im selben Job verifiziert.
+      - name: Bauen, pushen, signieren
+        if: env.PUBLISH == 'true'
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.COSIGN_PRIVATE_KEY }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          PATH=$RUNNER_TEMP/bin:$PATH
+          src=$RUNNER_TEMP/src
+          ctx=$RUNNER_TEMP/ctx
+          registry=hydra.registry.com
+          PROJECT='' NAME='' DEPLOY_HOSTS='' BINFMT='' BUNDLE_EXTRA=''   # fehlt ein Name in stack.sh, gilt er als leer
+          IMAGES=()
+          # shellcheck source=/dev/null  # deploy/stack.sh des gebauten Commits
+          source "$ctx/deploy/stack.sh"
+          pub=$ctx/.github/cosign/$PROJECT.pub
+          declare -A digests=()   # Image-Ref -> gepushter Digest, für docker-image://<ref>{sha}
+          binfmt=0
+
+          fail() { echo "::error::$*"; exit 1; }
+
+          # publish <img> <platforms> <buildx-Argumente…>: Tag <sha>, bei workflow_run auch main; Digest aus der
+          # Metadatei, signiert und verifiziert; die Tags kommen vor dem Build in die Aufräumliste.
+          publish() {
+            local img=$1 platforms=$2 digest ref
+            local -a refs=("$img:$SHA") tags=()
+            shift 2
+            [[ $GITHUB_EVENT_NAME != workflow_run ]] || refs+=("$img:main")
+            for ref in "${refs[@]}"; do tags+=(-t "$ref"); done
+            printf '%s\n' "${refs[@]}" >>"$RUNNER_TEMP/built"
+            docker buildx build --pull --platform "$platforms" --provenance=false --sbom=false \
+              --build-arg APP_REVISION="$SHA" --label org.opencontainers.image.revision="$SHA" \
+              --cache-from type=registry,ref="$img:main" --cache-to type=inline \
+              "${tags[@]}" --push --metadata-file "$RUNNER_TEMP/metadata.json" "$@"
+            digest=$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/metadata.json")
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || fail "kein Digest für $img in der buildx-Metadatei"
+            COSIGN_YES=true cosign sign --key env://COSIGN_PRIVATE_KEY --tlog-upload=false -a revision="$SHA" \
+              "$img@$digest"
+            cosign verify --key "$pub" --insecure-ignore-tlog=true -a revision="$SHA" "$img@$digest" >/dev/null
+            digests[$img]=$digest
+            for ref in "${refs[@]}"; do echo "- \`$ref\` \`$digest\`" >>"$GITHUB_STEP_SUMMARY"; done
+          }
+
+          cosign public-key --key env://COSIGN_PRIVATE_KEY | cmp - "$pub" ||
+            fail "COSIGN_PRIVATE_KEY und COSIGN_PASSWORD passen nicht zu .github/cosign/$PROJECT.pub"
+          printf '### Veröffentlicht, signiert und verifiziert\n\n' >>"$GITHUB_STEP_SUMMARY"
+
+          # name|dockerfile|platforms|target[,<ctx>=<pfad>…]: Hauptkontext ist das Verzeichnis des Dockerfiles,
+          # benannte Kontexte sind relativ zum Archiv-Root oder docker-image://<ref>{sha} eines früheren Eintrags.
+          for entry in "${IMAGES[@]}"; do
+            IFS='|' read -r name file platforms rest <<<"$entry"
+            IFS=, read -r -a extra <<<"$rest"
+            file=$ctx/$file
+            args=(-f "$file")
+            [[ -z ${extra[0]:-} ]] || args+=(--target "${extra[0]}")
+            for pair in "${extra[@]:1}"; do
+              path=${pair#*=}
+              if [[ $path == docker-image://* ]]; then
+                [[ $path == *'{sha}' ]] || fail "$name: $pair endet nicht auf {sha}"
+                ref=${path#docker-image://}
+                ref=${ref%'{sha}'}
+                [[ -n ${digests[$ref]:-} ]] || fail "$name: kein früherer IMAGES-Eintrag mit der Ref $ref"
+                path=docker-image://$ref@${digests[$ref]}
+              else
+                path=$ctx/$path
+                path=${path%/.}
+              fi
+              args+=(--build-context "${pair%%=*}=$path")
+            done
+            if [[ $platforms == *linux/arm64* ]] && ((!binfmt)); then
+              [[ -n $BINFMT ]] || fail "$name baut linux/arm64, aber BINFMT in deploy/stack.sh ist leer"
+              re=':[A-Za-z0-9_][A-Za-z0-9._-]*@sha256:[0-9a-f]{64}$'
+              [[ $BINFMT =~ ^"$registry/mirror/docker.io/tonistiigi/binfmt"$re ]] ||
+                fail "BINFMT ist nicht $registry/mirror/docker.io/tonistiigi/binfmt:<tag>@sha256:<64 hex> (R32)"
+              docker run --privileged --rm "$BINFMT" --install arm64
+              binfmt=1
+            fi
+            publish "$registry/$PROJECT/$name" "$platforms" "${args[@]}" "${file%/*}"
+          done
+
+          # Bundle (R24): FROM scratch, /bundle/ = git archive deploy, .envs/*.sample, BUNDLE_EXTRA + MANIFEST.sha256
+          if [[ -f $ctx/deploy/compose.yml ]]; then
+            read -r -a extra <<<"$BUNDLE_EXTRA"
+            mkdir "$RUNNER_TEMP/bundle"
+            git -C "$src" archive "$SHA" deploy ':(glob).envs/*.sample' "${extra[@]}" | tar -x -C "$RUNNER_TEMP/bundle"
+            cd "$RUNNER_TEMP/bundle"
+            find . -type f ! -path ./MANIFEST.sha256 -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > MANIFEST.sha256
+            printf 'FROM scratch\nCOPY . /bundle/\n' >"$RUNNER_TEMP/bundle.Dockerfile"
+            publish "$registry/$PROJECT/deploy" linux/amd64,linux/arm64 -f "$RUNNER_TEMP/bundle.Dockerfile" \
+              "$RUNNER_TEMP/bundle"
+          fi
+
+          if [[ -n $DEPLOY_HOSTS ]]; then
+            printf '\nDeploy je Host:\n\n```\n' >>"$GITHUB_STEP_SUMMARY"
+            for host in $DEPLOY_HOSTS; do
+              dir=$NAME
+              [[ $host != lab ]] || dir=deploy/$NAME
+              printf '%s: ~/%s/deploy/deploy.sh %s\n' "$host" "$dir" "$SHA" >>"$GITHUB_STEP_SUMMARY"
+            done
+            printf '```\n' >>"$GITHUB_STEP_SUMMARY"
+          fi
+
+      # Auch nach einem Fehler. Abgemeldet wird nur das job-eigene DOCKER_CONFIG: ein Lauf, der vor dem Setzen
+      # scheiterte, meldet den Login des Hosts nicht ab.
+      - name: Lokale Images entfernen und abmelden
+        if: always()
+        run: |
+          set -euo pipefail
+          if [[ -f $RUNNER_TEMP/built ]]; then
+            mapfile -t refs <"$RUNNER_TEMP/built"
+            docker image rm "${refs[@]}" || true   # ein gescheiterter Build hinterlässt nicht jedes Tag
+          fi
+          [[ ${DOCKER_CONFIG:-} == "$RUNNER_TEMP/docker-config" ]] || exit 0
+          docker logout hydra.registry.com || true
+          rm -rf "$DOCKER_CONFIG"
