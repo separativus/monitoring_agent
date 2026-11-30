@@ -1,5 +1,19 @@
+# convention v1 begin
+.env
+.env.*
+*.env
+*.key
+*.pem
+secrets/
+/.envs/*
+!/.envs/*.sample
+!/.envs/ci.env
+/data/
+/backups/
+/logs/
+/.releases/
+/.local/
+# convention v1 end
+
 # Claude Code lokale Settings
 .claude/settings.local.json
-
-# Per-host settings (template: .env.example)
-.env

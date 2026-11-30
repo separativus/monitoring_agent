@@ -1,0 +1,73 @@
+# CI of monitoring_agent: the convention selfcheck with gitleaks, and a proof
+# that the dev stack comes up. The repository is public and its runner is
+# self-hosted, so CI runs on push and by hand only, never for pull requests
+# from forks. Every pull uses the login of the runner host; no job reads a
+# secret. build-push.yml listens for this workflow by its name, CI.
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  selfcheck:
+    runs-on: [self-hosted, "${{ vars.RUNNER_LABEL }}"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: selfcheck
+        run: deploy/deploy.sh --selfcheck
+      - name: gitleaks
+        run: >-
+          docker run --rm --network none -v "$PWD:/repo:ro"
+          hydra.registry.com/mirror/docker.io/zricethezav/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+          dir --no-banner --redact /repo
+
+  dev-stack:
+    runs-on: [self-hosted, "${{ vars.RUNNER_LABEL }}"]
+    timeout-minutes: 10
+    env:
+      COMPOSE_PROJECT_NAME: monitoring_agent_ci_${{ github.run_id }}
+      DEV_TAG: ci-${{ github.run_id }}
+      DEV_NODE_EXPORTER_PORT: ""
+      DEV_CADVISOR_PORT: ""
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./dev.sh up
+      - name: Smoke
+        run: |
+          ne=$(./dev.sh port node-exporter 9100)
+          ca=$(./dev.sh port cadvisor 8080)
+          # grep -c reads to the end and prints the count; a grep that stops at the
+          # first match would make curl fail under pipefail.
+          curl -fsS "http://$ne/metrics" | grep -c '^node_exporter_build_info'
+          curl -fsS "http://$ca/healthz"
+          # cAdvisor may need a moment until it lists a container that just started
+          for _ in 1 2 3 4 5; do
+            if curl -fsS --max-time 15 "http://$ca/metrics" |
+              grep -c "^container_last_seen{.*name=\"${COMPOSE_PROJECT_NAME}-node-exporter-1\""; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::cAdvisor does not list the node-exporter container of this run"
+          exit 1
+      - if: failure()
+        run: ./dev.sh logs --no-color --tail 100
+      # The stack builds no image, so no ci-<run_id> tag is left to remove.
+      - if: always()
+        run: ./dev.sh down -v

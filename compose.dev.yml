@@ -1,0 +1,19 @@
+# Dev overlay for lab (convention v1). Use it only through ./dev.sh.
+# Production side effects switched off: none exist (the stack writes nothing
+# and has no public door and no cron).
+# Reset for dev: container_name (the deploy instance on lab holds the names),
+# the host ports and the restart policy.
+name: monitoring_agent_dev
+
+services:
+  node-exporter:
+    container_name: !reset null
+    restart: "no"
+    ports: !override
+      - "${DEV_BIND:-127.0.0.1}:${DEV_NODE_EXPORTER_PORT:-}:9100"
+
+  cadvisor:
+    container_name: !reset null
+    restart: "no"
+    ports: !override
+      - "${DEV_BIND:-127.0.0.1}:${DEV_CADVISOR_PORT:-}:8080"
