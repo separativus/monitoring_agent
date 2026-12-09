@@ -20,7 +20,7 @@ The agent stack is intentionally minimal: two upstream containers (`node-exporte
               |   monitoring_agent    |
               |   (this repo)         |
               |                       |
-              |  node-exporter :9100  |  <-- /proc, /sys, /rootfs
+              |  node-exporter :9100  |  <-- /proc, /sys, /rootfs, textfile dir
               |  cadvisor      :8080  |  <-- /var/run, /var/lib/docker
               +-----------+-----------+
                           |
@@ -56,7 +56,7 @@ Not every monitored host runs this agent: `syno` (Synology NAS, 10.0.120.5) has 
 monitoring_agent/
 ├── deploy/
 │   ├── compose.yml          # the entire agent: 2 services, host bind-mounts, limits, healthchecks
-│   ├── stack.sh             # the only repo-specific control file: deploy hosts, kept names, hook stack_health
+│   ├── stack.sh             # the only repo-specific control file: deploy hosts, kept names, hooks stack_pre_up and stack_health
 │   └── deploy.sh            # canonical copy: the only way to change the stack on a host
 ├── compose.dev.yml          # dev overlay for lab: project monitoring_agent_dev, 127.0.0.1 only, restart "no"
 ├── dev.sh                   # canonical copy: the one command for the dev stack
@@ -76,7 +76,7 @@ The compose file is identical on every host. The only per-host input is `.envs/c
 
 ### Prerequisites
 - Docker Engine with Compose v2 (`docker compose ...`)
-- Read access to `/proc`, `/sys`, `/`, `/var/run`, `/var/lib/docker`, `/dev/disk` on the host
+- Read access to `/proc`, `/sys`, `/`, `/var/run`, `/var/lib/docker`, `/dev/disk` on the host, and the textfile directory `/home/runner/.local/share/node-exporter/textfile` (see Configuration)
 - Inbound TCP `9100` and `8080` reachable from `hydra` (10.0.50.10) on the management network
 
 ### Dev stack (lab)
@@ -119,6 +119,7 @@ Everything else lives inline in `deploy/compose.yml`:
 
 - The compose project name is pinned via top-level `name: monitoring_agent` — this becomes the `stack` label on the server side and must be identical on every host (it used to drift to `monitoring-agent` on lab/live via directory-name derivation; fixed 2026-07-16).
 - `node-exporter` runs with `--path.procfs=/host/proc`, `--path.sysfs=/host/sys`, `--path.rootfs=/rootfs`, and excludes pseudo-filesystems via `--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($|/)`.
+- `node-exporter` also reads the `*.prom` files of `/home/runner/.local/share/node-exporter/textfile` (`--collector.textfile.directory=/host/textfile`, a read-only bind of its own, the same path on all five hosts). Other jobs of the host write their backup metrics there: `deploy.sh --backup` of every stack with state `backup_<NAME>.prom` (`backup_last_success_timestamp_seconds{stack="<NAME>"}`), the pull job on hydra `backup_pull.prom` (`backup_pull_last_success_timestamp_seconds{source="<h>"}`), lab-backup on lab `backup_lab-backup.prom`. A writer leaves the file at 0644 and writes it through a temporary file in the same directory plus `mv`; the files carry no `host` label, Prometheus adds it. The bind has `create_host_path: false`, so Docker never creates the directory as root; `stack_pre_up` creates it (0755, runner) if it is missing.
 - `cadvisor` is `privileged: true` and bind-mounts the docker socket area read-only.
 - `cadvisor` runs with `--disable_metrics=disk,<v0.55.1 default set>`: under the containerd snapshotter the per-container fs-usage walk covers the whole merged rootfs and starves/OOMs the container (see Gotchas). Dashboards only use the diskIO counters.
 - The `node-exporter` healthcheck probes `/`, not `/metrics` (see Gotchas).
@@ -142,7 +143,7 @@ deploy/deploy.sh --status    # release, drift, health
 deploy/deploy.sh --rollback  # back to the previous release, without the registry
 ```
 
-A deploy waits for both healthchecks and then runs `stack_health` from `deploy/stack.sh`: `BIND_IP` is an address of this host, both exporters answer on it, and cAdvisor lists the `node-exporter` container. If that fails, it rolls back by itself. No `docker compose up` by hand, no scp and no `git pull` on a deploy host. The stack is stateless, so `--backup` is a no-op. Containers are `restart: unless-stopped` so they survive reboots.
+Before the switch, `stack_pre_up` creates the textfile directory if it is missing. A deploy waits for both healthchecks and then runs `stack_health` from `deploy/stack.sh`: `BIND_IP` is an address of this host, both exporters answer on it, and cAdvisor lists the `node-exporter` container. If that fails, it rolls back by itself. No `docker compose up` by hand, no scp and no `git pull` on a deploy host. The stack is stateless, so `--backup` is a no-op. Containers are `restart: unless-stopped` so they survive reboots.
 
 For a **new** host: add its `hostname -s` to `DEPLOY_HOSTS`, create `.envs/compose.env` from the sample, copy `.github/cosign/monitoring_agent.pub` to `.envs/cosign.pub` and do the first install from the convention README. Afterwards register it once on the server side: add `<name>:<ip>` to `MONITOR_HOSTS` in `monitoring/.env` on hydra, `docker compose up -d prometheus`, run the verify gate (see `monitoring/CLAUDE.md`).
 
@@ -162,6 +163,7 @@ deploy/deploy.sh --compose logs -f --tail=50    # one-off compose commands: logs
 | Source        | Port | Endpoint    | What                                                                        |
 |---------------|------|-------------|-----------------------------------------------------------------------------|
 | node-exporter | 9100 | `/metrics`  | CPU, load, memory, disk usage/IO, network, filesystem, time, uname, hwmon   |
+| node-exporter | 9100 | `/metrics`  | `*.prom` files of the textfile directory: backup metrics of the host's stacks, on hydra those of the pull job |
 | cAdvisor      | 8080 | `/metrics`  | Per-container CPU, memory, network, blkio, fs (via cgroups + docker.sock)   |
 | cAdvisor      | 8080 | `/healthz`  | Liveness probe                                                              |
 
@@ -179,7 +181,7 @@ Scrape cadence is set on the **server** side (`monitoring` repo): `scrape_interv
 ## Conventions
 
 - **Pinned image tags only.** No `:latest` anywhere — both images are pinned by tag and digest, and only `deploy/compose.yml` names the versions.
-- **Read-only bind mounts** wherever the container only needs to observe (`/proc`, `/sys`, `/`, `/var/run`, `/var/lib/docker`, `/dev/disk`).
+- **Read-only bind mounts** wherever the container only needs to observe (`/proc`, `/sys`, `/`, `/var/run`, `/var/lib/docker`, `/dev/disk`, the textfile directory).
 - **Resource limits on every service.** Required to prevent cAdvisor runaway.
 - **Healthchecks on every service.** 30s interval, 5s timeout, 3 retries.
 - **Stable container names** (`node-exporter`, `cadvisor`) for predictable `docker ps` output across hosts.
@@ -191,7 +193,7 @@ These are 2026-current notes worth knowing before making changes:
 1. **Grafana Agent went EOL on 2025-11-01.** Its replacement, **Grafana Alloy**, is now the recommended unified collector. Alloy ships `prometheus.exporter.unix` (drop-in for node-exporter — same metric names, dashboards keep working) and `prometheus.exporter.cadvisor` in a single binary, so a future migration could collapse this whole compose file into one Alloy container per host. Worth considering if logs/traces are ever added — Alloy handles all three signals from one config.
 2. **Cardinality control on cAdvisor.** cAdvisor is the #1 cardinality offender in a Prometheus stack. The server side already drops `id` and `container_label_.*` via `metric_relabel_configs`; if more drops are needed, they belong on the **server** so the network payload still benefits — but `--docker_only`, `--store_container_labels=false`, and `--disable_metrics=` flags on cAdvisor itself are the cleanest approach. `--disable_metrics=disk,…` is set (see Configuration); the other two are not.
 3. **cAdvisor `housekeeping_interval`** defaults to 1s in older versions and 10s in 0.55.x — leave it alone unless CPU pressure shows up. Setting it lower causes the well-known cAdvisor CPU runaway.
-4. **node-exporter** ships a distroless image variant. Only default collectors are enabled here; if textfile or systemd collectors are added later, enable one at a time and watch `scrape_duration_seconds`.
+4. **node-exporter** ships a distroless image variant. The default collectors are enabled here, the textfile collector with a directory; if the systemd collector is added later, watch `scrape_duration_seconds`.
 5. **OpenTelemetry Collector Docker Stats receiver** is a viable cAdvisor alternative for pure-Docker (non-Kubernetes) hosts and is simpler than cAdvisor for this exact topology. The Kubernetes Node SIG has a roadmap to phase cAdvisor out of its current role; for a homelab the migration isn't urgent, but it's the direction the ecosystem is moving.
 6. **TLS / auth on `:9100` and `:8080`.** Both ports bind to `BIND_IP` only, i.e. the management/WireGuard address Prometheus scrapes, and are unauthenticated there. Acceptable inside the lab VLAN and the WG tunnel, but if these endpoints ever need to traverse the WireGuard link from `live` without WG, use `--web.config.file` on node-exporter for TLS + basic auth. Same goes for cAdvisor (`--http_auth_file`).
 
@@ -206,6 +208,7 @@ These are 2026-current notes worth knowing before making changes:
 - **cAdvisor + containerd snapshotter = fs-usage walk over the full rootfs.** hydra, lab, live and edge run Docker with `Driver=overlayfs` (`io.containerd.snapshotter.v1`). There cAdvisor's fsHandler walks `/var/lib/docker/rootfs/overlayfs/<cid>` (the merged view, GBs per container) instead of just the upperdir. With many or crash-looping containers (lab 2026-09-11) or simply after a reboot that starts all containers at once (hydra 2026-09-16, 31 containers) the walks take minutes, pin the CPU limit, push the container into its memcg OOM every ~15 min and `/metrics` stops answering within the 10 s scrape timeout → `TargetDown`. Symptoms: `docker stats cadvisor` at ~100 % CPU / at the memory limit, `docker logs cadvisor | grep fsHandler` full of "took 1m…", `dmesg | grep oom` naming cadvisor. That is why `disk` is in `--disable_metrics`; don't remove it.
 - **node-exporter healthcheck must not hit `/metrics`.** `wget --spider` closes the socket after the response headers; node-exporter then logs `error encoding and sending metric family … broken pipe` once per metric family, ~560 lines/min, which grew a 4 GB json log on hydra. The check probes the landing page `/` instead (the `/-/healthy` endpoint does not exist in v1.12.1), and both services now rotate their logs.
 - **Image registry.** Both images come from the mirror in the homelab Harbor, which copies the upstream index unchanged: lab and hydra pull through `hydra.registry.com`, live, edge and pi through `container-registry.utilia.run` (`REGISTRY` in `.envs/compose.env`). A tag must be in the mirror before a deploy can pull it.
+- **Keep the textfile directory in place.** Without it node-exporter does not start, after a reboot too (`create_host_path: false`). If it was removed and created again, the running container still sees the old, deleted one: `deploy/deploy.sh --compose restart node-exporter`.
 - **No dashboards or alert rules in this repo.** Those live in the `monitoring` sibling under `monitoring/grafana/dashboards` and (if/when added) Prometheus rule files.
 
 ## External Resources

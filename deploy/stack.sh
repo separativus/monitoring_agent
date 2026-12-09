@@ -15,6 +15,16 @@ NO_GATE=()
 WAIT_SECONDS=120; MIN_FREE_GB=2     # healthcheck interval is 30 s; the stack stores nothing
 CRON=()
 
+# The textfile directory that node-exporter binds (deploy/compose.yml, create_host_path: false). Created here as runner
+# with the mode its writers use (deploy.sh --backup, backup-pull.sh), so a host without it does not fail the deploy.
+stack_pre_up() {
+  local d=/home/runner/.local/share/node-exporter/textfile
+  if [ ! -d "$d" ]; then
+    install -d -m 0755 "$d"
+    echo "created $d"
+  fi
+}
+
 # The scrape address belongs to this host, both exporters answer on it, and cAdvisor sees Docker.
 # grep -c reads its input to the end. A reader that exits at the first match (grep -q) makes curl fail (exit 23) and, under pipefail, the pipeline.
 stack_health() {
