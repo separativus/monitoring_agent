@@ -29,11 +29,25 @@ services:
       - /proc:/host/proc:ro
       - /sys:/host/sys:ro
       - /:/rootfs:ro
+      # *.prom files of the other jobs on this host (backup metrics of
+      # deploy.sh --backup, the pull job on hydra, lab-backup on lab). Same
+      # path on all five hosts. node-exporter runs as nobody and /home/runner
+      # is 0750 or 0700, so the directory gets a bind of its own instead of a
+      # path under /rootfs. create_host_path: false keeps Docker from creating
+      # it as root, where runner could no longer write; stack_pre_up in
+      # deploy/stack.sh creates it as runner if it is missing.
+      - type: bind
+        source: /home/runner/.local/share/node-exporter/textfile
+        target: /host/textfile
+        read_only: true
+        bind:
+          create_host_path: false
     command:
       - '--path.procfs=/host/proc'
       - '--path.sysfs=/host/sys'
       - '--path.rootfs=/rootfs'
       - '--collector.filesystem.mount-points-exclude=^/(sys|proc|dev|host|etc)($$|/)'
+      - '--collector.textfile.directory=/host/textfile'
     ports:
       - "${BIND_IP:?set BIND_IP in .envs/compose.env, see .envs/compose.env.sample}:9100:9100"
     healthcheck:

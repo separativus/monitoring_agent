@@ -55,6 +55,13 @@ jobs:
           # grep -c reads to the end and prints the count; a grep that stops at the
           # first match would make curl fail under pipefail.
           curl -fsS "http://$ne/metrics" | grep -c '^node_exporter_build_info'
+          # The textfile collector reads the bound host directory: no read error, and
+          # one mtime series per *.prom file there (lab has at least lab-backup's).
+          m=$(curl -fsS "http://$ne/metrics")
+          grep -x 'node_textfile_scrape_error 0' <<<"$m"
+          for f in /home/runner/.local/share/node-exporter/textfile/*.prom; do
+            grep -F "node_textfile_mtime_seconds{file=\"/host/textfile/${f##*/}\"}" <<<"$m"
+          done
           curl -fsS "http://$ca/healthz"
           # cAdvisor may need a moment until it lists a container that just started
           for _ in 1 2 3 4 5; do
